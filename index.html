@@ -156,6 +156,74 @@
   .chevron { transition: transform 0.2s ease; color: #5B7A5B; }
   .chevron.open { transform: rotate(180deg); }
   .explanation { font-size: 13.5px; color: #4A4F49; line-height: 1.55; margin: 0 2px 16px; padding-left: 12px; border-left: 2px solid #D4AF6A; }
+
+  /* Tussentitels / secties */
+  .section-header {
+    font-family: 'Fraunces', serif;
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #C9432B;
+    padding: 22px 2px 8px;
+    border-bottom: none;
+  }
+  li.section-header:first-child { padding-top: 4px; }
+
+  /* Lang indrukken = markeren om te bestellen */
+  .list-item.highlighted {
+    background: #FBEBB5;
+    margin: 0 -20px;
+    padding-left: 20px;
+    padding-right: 20px;
+    border-radius: 4px;
+  }
+  .list-item { transition: background 0.15s ease; }
+
+  /* Meer info */
+  .explanation-wrap { padding-bottom: 4px; }
+  .extra-info {
+    font-size: 13px; color: #4A4F49; line-height: 1.55;
+    margin: 10px 2px 16px 12px; padding-left: 12px;
+    border-left: 2px dashed #5B7A5B;
+    font-style: italic;
+  }
+  .btn-more-info {
+    background: transparent; border: 1px solid #5B7A5B; color: #5B7A5B;
+    font-size: 12px; font-weight: 600; padding: 6px 12px;
+    border-radius: 999px; cursor: pointer; margin: 0 0 16px 2px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-more-info:disabled { opacity: 0.6; cursor: default; }
+  .spinner-tiny {
+    width: 11px; height: 11px; display: inline-block;
+    border: 2px solid #C9D6C9; border-top-color: #5B7A5B;
+    border-radius: 50%; animation: spin 0.8s linear infinite;
+  }
+
+  /* Historiek-paneel */
+  .history-panel {
+    background: #EDE7D6; border: 1px solid #DCD3B8; border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 20px;
+  }
+  .history-title { font-size: 12px; font-weight: 600; color: #4A4F49; text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 10px; }
+  .history-empty { font-size: 13px; color: #8A9089; margin: 0; }
+  ul.history-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .history-item { display: flex; align-items: center; gap: 8px; }
+  .history-item-btn {
+    flex: 1; display: flex; align-items: center; gap: 10px;
+    background: #F7F3E9; border: 1px solid #DCD3B8; border-radius: 8px;
+    padding: 8px 10px; cursor: pointer; text-align: left; font-family: inherit;
+  }
+  .history-thumb { width: 38px; height: 38px; border-radius: 5px; overflow: hidden; flex-shrink: 0; }
+  .history-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .history-meta p { margin: 0; }
+  .history-lang { font-size: 13px; font-weight: 600; color: #1B1F1C; }
+  .history-date { font-size: 11.5px; color: #8A9089; margin-top: 2px !important; }
+  .history-delete {
+    background: transparent; border: none; color: #C9432B;
+    font-size: 14px; cursor: pointer; padding: 6px 8px; flex-shrink: 0;
+  }
   .key-banner {
     background: #EDE7D6; border: 1px solid #DCD3B8; border-radius: 10px;
     padding: 16px; margin-bottom: 20px; font-size: 13px; color: #4A4F49; line-height: 1.5;
@@ -177,6 +245,7 @@
     <div class="lang-picker">
       <span class="lang-label">vertaal naar</span>
       <select id="targetLang"></select>
+      <button class="btn-edit-key" onclick="toggleHistoryPanel()">Historiek</button>
       <button class="btn-edit-key" onclick="toggleKeyPanel()">Edit API</button>
     </div>
   </header>
@@ -196,13 +265,37 @@ const MODELS = [
 
 let state = {
   image: null,
-  status: "idle", // idle | loading | done | error
+  status: "idle", // idle | loading | done | error | compressing
   items: [],
   menuLang: "",
   errorMsg: "",
   openIdx: null,
   showKeyPanel: false,
+  showHistoryPanel: false,
+  highlighted: {},   // { dishIdx: true }
+  extraInfo: {},     // { dishIdx: "extra tekst" }
+  extraLoading: null, // dishIdx die momenteel laadt, of null
+  currentHistoryId: null, // id van de geladen historiek-entry, indien van toepassing
 };
+
+let pressTimer = null;
+let longPressFired = false;
+const LONG_PRESS_MS = 500;
+
+function startPress(idx) {
+  cancelPress();
+  longPressFired = false;
+  pressTimer = setTimeout(() => {
+    state.highlighted[idx] = !state.highlighted[idx];
+    longPressFired = true;
+    persistHighlightsToHistory();
+    render();
+  }, LONG_PRESS_MS);
+}
+function endPress() { cancelPress(); }
+function cancelPress() {
+  if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+}
 
 function getApiKey() { return localStorage.getItem("openrouter_key") || ""; }
 function setApiKey(k) { localStorage.setItem("openrouter_key", k); }
@@ -231,6 +324,31 @@ function render() {
           ${apiKey ? `<button class="btn-cancel-key" onclick="closeKeyPanel()">Annuleer</button>` : ""}
         </div>
       </div>`;
+  }
+
+  if (state.showHistoryPanel) {
+    const history = getHistory();
+    html += `<div class="history-panel">`;
+    if (history.length === 0) {
+      html += `<p class="history-empty">Nog geen opgeslagen menu's. Scan er eentje — die wordt hier bewaard.</p>`;
+    } else {
+      html += `<p class="history-title">Eerder gescande menu's</p><ul class="history-list">`;
+      history.slice().reverse().forEach((entry) => {
+        html += `
+          <li class="history-item">
+            <button class="history-item-btn" onclick="loadFromHistory('${entry.id}')">
+              <div class="history-thumb"><img src="${entry.image}" alt="Menu" /></div>
+              <div class="history-meta">
+                <p class="history-lang">${escapeHtml(entry.menuLang)} → ${escapeHtml(entry.targetLang)}</p>
+                <p class="history-date">${escapeHtml(entry.dateLabel)} · ${entry.items.filter(i => i.type !== "section").length} gerechten</p>
+              </div>
+            </button>
+            <button class="history-delete" onclick="deleteFromHistory('${entry.id}')" aria-label="Verwijder">✕</button>
+          </li>`;
+      });
+      html += `</ul>`;
+    }
+    html += `</div>`;
   }
 
   if (state.status === "compressing") {
@@ -278,10 +396,24 @@ function render() {
       html += `<p class="no-items">Geen gerechten herkend op deze foto. Probeer een scherpere of vollediger foto.</p>`;
     } else {
       html += `<ul class="list">`;
-      state.items.forEach((item, idx) => {
+      let dishIdx = -1; // index enkel voor "dish"-items, secties tellen niet mee
+      state.items.forEach((item) => {
+        if (item.type === "section") {
+          html += `<li class="section-header">${escapeHtml(item.title)}</li>`;
+          return;
+        }
+        dishIdx++;
+        const idx = dishIdx;
         const open = state.openIdx === idx;
+        const highlighted = state.highlighted && state.highlighted[idx];
+        const extra = state.extraInfo && state.extraInfo[idx];
+        const extraLoading = state.extraLoading === idx;
+
         html += `
-          <li class="list-item">
+          <li class="list-item ${highlighted ? "highlighted" : ""}"
+              data-idx="${idx}"
+              ontouchstart="startPress(${idx})" ontouchend="endPress()" ontouchmove="cancelPress()"
+              onmousedown="startPress(${idx})" onmouseup="endPress()" onmouseleave="cancelPress()">
             <button class="item-row" onclick="toggleItem(${idx})">
               <div class="item-text">
                 <p class="item-original">${escapeHtml(item.original)}</p>
@@ -292,7 +424,15 @@ function render() {
                 <span class="chevron ${open ? "open" : ""}">▾</span>
               </div>
             </button>
-            ${open ? `<p class="explanation">${escapeHtml(item.explanation)}</p>` : ""}
+            ${open ? `
+              <div class="explanation-wrap">
+                <p class="explanation">${escapeHtml(item.explanation)}</p>
+                ${extra ? `<p class="extra-info">${escapeHtml(extra)}</p>` : ""}
+                ${!extra ? `
+                  <button class="btn-more-info" onclick="event.stopPropagation(); getMoreInfo(${idx})" ${extraLoading ? "disabled" : ""}>
+                    ${extraLoading ? `<span class="spinner-tiny"></span> Meer info laden…` : "+ Meer info"}
+                  </button>` : ""}
+              </div>` : ""}
           </li>`;
       });
       html += `</ul>`;
@@ -328,6 +468,7 @@ function closeKeyPanel() {
 }
 
 function toggleItem(idx) {
+  if (longPressFired) { longPressFired = false; return; }
   state.openIdx = state.openIdx === idx ? null : idx;
   render();
 }
@@ -380,144 +521,4 @@ function compressImage(dataUrl, maxDimension, quality) {
         }
       }
       const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL("image/jpeg", quality));
-    };
-    img.onerror = reject;
-    img.src = dataUrl;
-  });
-}
-
-function resetAll() {
-  state = { image: null, status: "idle", items: [], menuLang: "", errorMsg: "", openIdx: null, showKeyPanel: state.showKeyPanel };
-  render();
-}
-
-async function scanMenu() {
-  const apiKey = getApiKey();
-  if (!apiKey) { alert("Voer eerst je OpenRouter API-key in."); return; }
-  state.status = "loading";
-  render();
-
-  const targetLang = targetLangSelect.value;
-  const systemPrompt = `Je bent een culinaire vertaler en gids. Je krijgt een foto van een menukaart, in eender welke taal.
-
-Taak:
-1. Herken de taal van het menu.
-2. Herken elk gerecht/drankje op de kaart (naam + prijs indien zichtbaar).
-3. Vertaal elke naam naar het ${targetLang} — niet letterlijk woord-voor-woord, maar zoals een local het zou uitleggen aan een toerist.
-4. Geef per item een korte, concrete uitleg (1-2 zinnen): wat zit erin, hoe wordt het bereid/geserveerd, is het pittig/zoet/etc, en eventuele opmerkelijke ingrediënten die een buitenlander zou willen weten.
-
-Antwoord UITSLUITEND met geldige JSON, geen markdown, geen uitleg errbuiten, in dit exacte formaat:
-{"detected_language": "naam van de taal van het menu", "items": [{"original": "...", "translated": "...", "explanation": "...", "price": "..."}]}
-
-Als er geen menu/gerechten te herkennen zijn, geef dan een lege items-array terug.`;
-
-  const base64 = state.image.split(",")[1];
-  const mediaType = state.image.substring(5, state.image.indexOf(";"));
-  let lastErr = null;
-
-  for (let i = 0; i < MODELS.length; i++) {
-    const model = MODELS[i];
-    try {
-      const response = await fetchWithTimeout("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + apiKey,
-          "HTTP-Referer": window.location.href,
-          "X-Title": "MenuLens"
-        },
-        body: JSON.stringify({
-          model: model,
-          temperature: 0.2,
-          messages: [
-            { role: "system", content: systemPrompt },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Herken en vertaal dit menu." },
-                { type: "image_url", image_url: { url: `data:${mediaType};base64,${base64}` } }
-              ]
-            }
-          ]
-        })
-      }, 25000);
-
-      if (!response.ok) {
-        // 429 = rate limited, 5xx = server issue -> probeer volgend gratis model
-        if ((response.status === 429 || response.status >= 500) && i < MODELS.length - 1) {
-          lastErr = new Error("Model " + model + " gaf status " + response.status + ", probeer volgend model…");
-          continue;
-        }
-        const errBody = await response.text();
-        throw new Error("API-fout (" + response.status + "): " + errBody.slice(0, 200));
-      }
-
-      const data = await response.json();
-      const rawText = data.choices?.[0]?.message?.content || "";
-      const parsed = extractJson(rawText);
-
-      if (!parsed) {
-        // Model gaf geen bruikbare JSON terug -> probeer volgend model
-        if (i < MODELS.length - 1) {
-          lastErr = new Error("Model " + model + " gaf geen geldige JSON terug, probeer volgend model…");
-          continue;
-        }
-        throw new Error("Kon het antwoord niet als JSON lezen.");
-      }
-
-      state.menuLang = parsed.detected_language || "onbekend";
-      state.items = Array.isArray(parsed.items) ? parsed.items : [];
-      state.status = "done";
-      render();
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (err.name === "AbortError") lastErr = new Error("Model " + model + " deed er te lang over.");
-      // ga door naar volgend model in de lijst
-    }
-  }
-
-  console.error(lastErr);
-  state.errorMsg = "Kon het menu niet verwerken (alle gratis modellen faalden of zijn overbelast). " + (lastErr?.message || "Probeer het straks opnieuw.");
-  state.status = "error";
-  render();
-}
-
-function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(id));
-}
-
-// Zoekt het eerste geldige JSON-object in tekst, ook als het model er extra
-// uitleg, markdown-fences of rommel omheen zet.
-function extractJson(text) {
-  if (!text) return null;
-  let cleaned = text.replace(/```json/gi, "").replace(/```/g, "").trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch (e) {
-    // Probeer het eerste { ... } blok te isoleren
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-    if (start !== -1 && end !== -1 && end > start) {
-      const slice = cleaned.slice(start, end + 1);
-      try {
-        return JSON.parse(slice);
-      } catch (e2) {
-        return null;
-      }
-    }
-    return null;
-  }
-}
-
-render();
-</script>
-</body>
-</html>
+      canvas.width = w
