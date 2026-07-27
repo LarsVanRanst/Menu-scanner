@@ -521,4 +521,305 @@ function compressImage(dataUrl, maxDimension, quality) {
         }
       }
       const canvas = document.createElement("canvas");
-      canvas.width = w
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+}
+
+function resetAll() {
+  state = {
+    image: null, status: "idle", items: [], menuLang: "", errorMsg: "", openIdx: null,
+    showKeyPanel: state.showKeyPanel, showHistoryPanel: false,
+    highlighted: {}, extraInfo: {}, extraLoading: null, currentHistoryId: null,
+  };
+  render();
+}
+
+async function scanMenu() {
+  const apiKey = getApiKey();
+  if (!apiKey) { alert("Voer eerst je OpenRouter API-key in."); return; }
+  state.status = "loading";
+  render();
+
+  const targetLang = targetLangSelect.value;
+  const systemPrompt = `Je bent een culinaire vertaler en gids. Je krijgt een foto van een menukaart, in eender welke taal.
+
+Taak:
+1. Herken de taal van het menu.
+2. Herken elk gerecht/drankje op de kaart (naam + prijs indien zichtbaar).
+3. Vertaal elke naam naar het ${targetLang} — niet letterlijk woord-voor-woord, maar zoals een local het zou uitleggen aan een toerist.
+4. Geef per item een korte, concrete uitleg (1-2 zinnen): wat zit erin, hoe wordt het bereid/geserveerd, is het pittig/zoet/etc, en eventuele opmerkelijke ingrediënten die een buitenlander zou willen weten.
+
+Antwoord UITSLUITEND met geldige JSON, geen markdown, geen uitleg errbuiten, in dit exacte formaat:
+{"detected_language": "naam van de taal van het menu", "items": [
+  {"type": "section", "title": "naam van de sectie, vertaald naar het ${targetLang}"},
+  {"type": "dish", "original": "...", "translated": "...", "explanation": "...", "price": "..."}
+]}
+
+Belangrijk over secties:
+- Als de menukaart tussentitels/kopjes heeft (bv. "Voorgerechten", "Hoofdgerechten", "Desserts", "Dranken"), voeg die toe als aparte objecten met "type": "section", vertaald naar ${targetLang}, vlak vóór de bijbehorende gerechten.
+- Als de kaart geen duidelijke secties heeft, laat "type": "section" gewoon volledig weg en geef enkel "type": "dish" items terug.
+- Elk gerecht krijgt altijd "type": "dish".
+
+Als er geen menu/gerechten te herkennen zijn, geef dan een lege items-array terug.`;
+
+  const base64 = state.image.split(",")[1];
+  const mediaType = state.image.substring(5, state.image.indexOf(";"));
+  let lastErr = null;
+
+  for (let i = 0; i < MODELS.length; i++) {
+    const model = MODELS[i];
+    try {
+      const response = await fetchWithTimeout("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + apiKey,
+          "HTTP-Referer": window.location.href,
+          "X-Title": "MenuLens"
+        },
+        body: JSON.stringify({
+          model: model,
+          temperature: 0.2,
+          messages: [
+            { role: "system", content: systemPrompt },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Herken en vertaal dit menu." },
+                { type: "image_url", image_url: { url: `data:${mediaType};base64,${base64}` } }
+              ]
+            }
+          ]
+        })
+      }, 25000);
+
+      if (!response.ok) {
+        // 429 = rate limited, 5xx = server issue -> probeer volgend gratis model
+        if ((response.status === 429 || response.status >= 500) && i < MODELS.length - 1) {
+          lastErr = new Error("Model " + model + " gaf status " + response.status + ", probeer volgend model…");
+          continue;
+        }
+        const errBody = await response.text();
+        throw new Error("API-fout (" + response.status + "): " + errBody.slice(0, 200));
+      }
+
+      const data = await response.json();
+      const rawText = data.choices?.[0]?.message?.content || "";
+      const parsed = extractJson(rawText);
+
+      if (!parsed) {
+        // Model gaf geen bruikbare JSON terug -> probeer volgend model
+        if (i < MODELS.length - 1) {
+          lastErr = new Error("Model " + model + " gaf geen geldige JSON terug, probeer volgend model…");
+          continue;
+        }
+        throw new Error("Kon het antwoord niet als JSON lezen.");
+      }
+
+      state.menuLang = parsed.detected_language || "onbekend";
+      state.items = Array.isArray(parsed.items) ? parsed.items : [];
+      state.status = "done";
+      state.highlighted = {};
+      state.extraInfo = {};
+      saveCurrentScanToHistory();
+      render();
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err.name === "AbortError") lastErr = new Error("Model " + model + " deed er te lang over.");
+      // ga door naar volgend model in de lijst
+    }
+  }
+
+  console.error(lastErr);
+  state.errorMsg = "Kon het menu niet verwerken (alle gratis modellen faalden of zijn overbelast). " + (lastErr?.message || "Probeer het straks opnieuw.");
+  state.status = "error";
+  render();
+}
+
+function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(id));
+}
+
+// Zoekt het eerste geldige JSON-object in tekst, ook als het model er extra
+// uitleg, markdown-fences of rommel omheen zet.
+function extractJson(text) {
+  if (!text) return null;
+  let cleaned = text.replace(/```json/gi, "").replace(/```/g, "").trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    // Probeer het eerste { ... } blok te isoleren
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end !== -1 && end > start) {
+      const slice = cleaned.slice(start, end + 1);
+      try {
+        return JSON.parse(slice);
+      } catch (e2) {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+const HISTORY_KEY = "menulens_history";
+const MAX_HISTORY = 20;
+
+function getHistory() {
+  try {
+    return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveHistory(list) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(list));
+  } catch (e) {
+    // localStorage vol (grote afbeeldingen) -> oudste entry verwijderen en opnieuw proberen
+    if (list.length > 1) {
+      saveHistory(list.slice(1));
+    }
+  }
+}
+
+function saveCurrentScanToHistory() {
+  const history = getHistory();
+  const id = "m_" + Date.now();
+  const entry = {
+    id,
+    image: state.image,
+    items: state.items,
+    menuLang: state.menuLang,
+    targetLang: targetLangSelect.value,
+    dateLabel: new Date().toLocaleDateString("nl-BE", { day: "numeric", month: "short" }),
+    highlighted: {},
+    extraInfo: {},
+  };
+  history.push(entry);
+  while (history.length > MAX_HISTORY) history.shift();
+  saveHistory(history);
+  state.currentHistoryId = id;
+}
+
+function persistHighlightsToHistory() {
+  if (!state.currentHistoryId) return;
+  const history = getHistory();
+  const entry = history.find(h => h.id === state.currentHistoryId);
+  if (entry) {
+    entry.highlighted = state.highlighted;
+    entry.extraInfo = state.extraInfo;
+    saveHistory(history);
+  }
+}
+
+function loadFromHistory(id) {
+  const history = getHistory();
+  const entry = history.find(h => h.id === id);
+  if (!entry) return;
+  state = {
+    image: entry.image,
+    status: "done",
+    items: entry.items,
+    menuLang: entry.menuLang,
+    errorMsg: "",
+    openIdx: null,
+    showKeyPanel: false,
+    showHistoryPanel: false,
+    highlighted: entry.highlighted || {},
+    extraInfo: entry.extraInfo || {},
+    extraLoading: null,
+    currentHistoryId: entry.id,
+  };
+  targetLangSelect.value = entry.targetLang || "Nederlands";
+  render();
+}
+
+function deleteFromHistory(id) {
+  const history = getHistory().filter(h => h.id !== id);
+  saveHistory(history);
+  render();
+}
+
+function toggleHistoryPanel() {
+  state.showHistoryPanel = !state.showHistoryPanel;
+  render();
+}
+
+async function getMoreInfo(idx) {
+  const apiKey = getApiKey();
+  if (!apiKey) { alert("Voer eerst je OpenRouter API-key in."); return; }
+
+  // Vind het juiste dish-item (rekening houdend met sectiekoppen die niet meetellen)
+  let dishIdx = -1;
+  let item = null;
+  for (const it of state.items) {
+    if (it.type === "section") continue;
+    dishIdx++;
+    if (dishIdx === idx) { item = it; break; }
+  }
+  if (!item) return;
+
+  state.extraLoading = idx;
+  render();
+
+  const targetLang = targetLangSelect.value;
+  const prompt = `Geef uitgebreidere, interessante achtergrondinformatie over dit gerecht van een menukaart, in het ${targetLang}. Gerecht (origineel): "${item.original}", vertaling: "${item.translated}". Denk aan: culturele/regionale achtergrond, typische bereidingswijze, veelvoorkomende variaties, en waarom het de moeite waard is (of net niet, indien relevant, bv. zeer pittig of ongebruikelijk voor westerse smaak). 3-5 zinnen, lopende tekst, geen opsomming, geen JSON — gewoon platte tekst.`;
+
+  for (let i = 0; i < MODELS.length; i++) {
+    try {
+      const response = await fetchWithTimeout("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + apiKey,
+          "HTTP-Referer": window.location.href,
+          "X-Title": "MenuLens"
+        },
+        body: JSON.stringify({
+          model: MODELS[i],
+          temperature: 0.4,
+          messages: [{ role: "user", content: prompt }]
+        })
+      }, 20000);
+
+      if (!response.ok) {
+        if ((response.status === 429 || response.status >= 500) && i < MODELS.length - 1) continue;
+        throw new Error("API-fout " + response.status);
+      }
+
+      const data = await response.json();
+      const text = (data.choices?.[0]?.message?.content || "").trim();
+      if (!text) { if (i < MODELS.length - 1) continue; throw new Error("Leeg antwoord"); }
+
+      state.extraInfo[idx] = text;
+      state.extraLoading = null;
+      persistHighlightsToHistory();
+      render();
+      return;
+    } catch (err) {
+      if (i === MODELS.length - 1) {
+        state.extraInfo[idx] = "Kon geen extra info ophalen. Probeer later opnieuw.";
+        state.extraLoading = null;
+        render();
+      }
+    }
+  }
+}
+
+render();
+</script>
+</body>
+</html>
