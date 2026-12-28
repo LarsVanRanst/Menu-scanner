@@ -269,10 +269,14 @@
 const LANGUAGES = ["Nederlands","English","Français","Deutsch","Español","Italiano","Português","日本語","中文","한국어"];
 // Fixed list of free vision models (":free" = always €0 on OpenRouter).
 // On error or rate-limit, automatically falls through to the next model.
+// Free vision models on OpenRouter (checked December 2026).
+// On error or rate-limit, automatically falls through to the next model.
 const MODELS = [
+  "nvidia/nemotron-3.5-super-vl:free",
   "google/gemma-4-31b-it:free",
   "google/gemma-4-26b-a4b-it:free",
-  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "openrouter/free" // last resort: router that picks an available free model
 ];
 
 let state = {
